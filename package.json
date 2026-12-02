@@ -1,0 +1,11 @@
+{
+  "name": "nononick-forge",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.2" },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "check:integrity": "node scripts/check-integrity.mjs",
+    "check:integrity:strict": "node scripts/check-integrity.mjs --strict"
+  }
+}
