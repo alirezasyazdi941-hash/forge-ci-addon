@@ -1,0 +1,189 @@
+name: Unzip, Test & Bundle
+
+# 1) extract  : safely unzips an uploaded archive into the repo and commits the result
+# 2) test     : syntax check + unit tests + integrity check (read-only permissions)
+# 3) bundle   : (optional) builds the Offline Installation Bundle for Toolchain Center
+on:
+  push:
+    paths:
+      - 'uploads/*.zip'
+      - 'uploads/**/*.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path of the ZIP inside the repo (e.g. uploads/nononick-forge-main.zip)'
+        required: true
+        type: string
+      target_dir:
+        description: 'Extraction directory ("." = repo root)'
+        required: false
+        default: '.'
+        type: string
+      strict:
+        description: 'Fail when local imports / precache entries / icons are missing'
+        required: false
+        default: false
+        type: boolean
+      build_bundle:
+        description: 'Also build the Offline Installation Bundle'
+        required: false
+        default: false
+        type: boolean
+      node_version:
+        description: 'Node.js runtime version to embed in the bundle'
+        required: false
+        default: '22.12.0'
+        type: string
+      toolchain:
+        description: 'npm tools to embed (space separated, pinned)'
+        required: false
+        default: 'vite@6 @angular/cli@19'
+        type: string
+
+concurrency:
+  group: unzip-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    name: Extract archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write          # only this job may push
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Run the extractor from a pristine copy so an archive can never replace it mid-run.
+      - name: Stage trusted tools
+        run: cp -r scripts "$RUNNER_TEMP/forge-tools"
+
+      - name: Resolve ZIP files
+        id: zips
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_ZIP: ${{ inputs.zip_path }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/zips.txt"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            case "$INPUT_ZIP" in
+              /*|*..*|'') echo "::error::zip_path must be a relative path inside the repo"; exit 1 ;;
+              *.zip) ;;
+              *) echo "::error::zip_path must end with .zip"; exit 1 ;;
+            esac
+            printf '%s\n' "$INPUT_ZIP" >> "$RUNNER_TEMP/zips.txt"
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            git show --name-only --diff-filter=AM --pretty= "$SHA" -- 'uploads/*.zip' >> "$RUNNER_TEMP/zips.txt"
+          else
+            git diff --name-only --diff-filter=AM "$BEFORE" "$SHA" -- 'uploads/*.zip' >> "$RUNNER_TEMP/zips.txt"
+          fi
+          while IFS= read -r f; do
+            [ -f "$f" ] || { echo "::error::ZIP not found: $f"; exit 1; }
+          done < "$RUNNER_TEMP/zips.txt"
+          echo "count=$(wc -l < "$RUNNER_TEMP/zips.txt")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/zips.txt"
+
+      - name: Extract safely
+        if: steps.zips.outputs.count != '0'
+        env:
+          TARGET: ${{ inputs.target_dir || '.' }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in /*|*..*) echo "::error::target_dir must stay inside the repo"; exit 1 ;; esac
+          mkdir -p "$TARGET"
+          while IFS= read -r zip; do
+            echo "::group::$zip"
+            node "$RUNNER_TEMP/forge-tools/unzip-safe.mjs" --zip "$zip" --dest "$TARGET" | tee -a "$RUNNER_TEMP/summary.jsonl"
+            echo "::endgroup::"
+          done < "$RUNNER_TEMP/zips.txt"
+          {
+            echo '### Extraction'
+            echo '```json'; cat "$RUNNER_TEMP/summary.jsonl"; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit result
+        id: commit
+        env:
+          TARGET: ${{ inputs.target_dir || '.' }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- "$TARGET"
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "Nothing to commit."
+          else
+            git commit -m "chore: unzip archive into ${TARGET} [skip ci]"
+            git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Test
+    needs: extract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}          # tip of the branch, i.e. including the extraction commit
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check (every .js / .mjs)
+        run: git ls-files -z '*.js' '*.mjs' | xargs -0 -r -n1 node --check
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Integrity (imports, precache, icons)
+        shell: bash            # enables pipefail so --strict failures are not hidden by tee
+        env:
+          STRICT: ${{ inputs.strict == true && '--strict' || '' }}
+        run: npm run --silent check:integrity -- $STRICT | tee -a "$GITHUB_STEP_SUMMARY"
+
+  bundle:
+    name: Offline bundle
+    needs: test
+    if: ${{ inputs.build_bundle == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build bundle
+        env:
+          NODE_VERSION: ${{ inputs.node_version }}
+          TOOLS: ${{ inputs.toolchain }}
+        run: bash scripts/build-offline-bundle.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-offline-bundle
+          path: |
+            dist/forge-offline-bundle.zip
+            dist/forge-offline-bundle.zip.sha256
+          retention-days: 30
+          compression-level: 0     # already a zip
